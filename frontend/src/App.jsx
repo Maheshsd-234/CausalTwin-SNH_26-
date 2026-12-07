@@ -115,10 +115,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      {/* Top Command Bar */}
+      {/* Top Command Bar & Domain/Fault Controls */}
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-slate-950/90 backdrop-blur">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          {/* Brand + Live Status Pill */}
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2.5">
               <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-300">
@@ -128,9 +127,6 @@ export default function App() {
                 <div className="flex items-center gap-2">
                   <span className="text-base font-bold tracking-tight text-white">
                     CausalTwin
-                  </span>
-                  <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                    SNH &apos;26
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-400">
@@ -165,7 +161,6 @@ export default function App() {
             )}
           </div>
 
-          {/* Domain Switcher + Chaos Fault Injector + CSV Upload */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
               <button
@@ -270,7 +265,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Guided Judge Walkthrough */}
+        {/* Interactive Guided Walkthrough */}
         <GuidedWalkthroughBar
           activeStep={walkthroughStep}
           busy={Boolean(busyAction)}
@@ -286,7 +281,7 @@ export default function App() {
           }}
         />
 
-        {/* Top KPI Strip */}
+        {/* Top KPI Summary Strip */}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <MetricCard
             title="Failure Probability"
@@ -342,7 +337,7 @@ export default function App() {
           isFaultCascade={isCritical || twinState?.mode === "root_cause_fault"}
         />
 
-        {/* Main Workspace Grid */}
+        {/* Main Telemetry, What-If & Diagnostics Grid */}
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
           <div className="space-y-5 lg:col-span-8">
             <TelemetryChart
@@ -362,7 +357,6 @@ export default function App() {
             />
           </div>
 
-          {/* Right AI Optimal Fix & Causal Diagnostics */}
           <aside className="space-y-5 lg:col-span-4">
             <RecommendationCard
               recommendation={recommendation}

@@ -46,6 +46,9 @@ class TwinRuntime:
 
     def __init__(self, initial_domain: str = "cloud_microservices") -> None:
         self._lock = threading.RLock()
+        self._recompute_lock = threading.Lock()
+        self._recomputing = False
+        self._epoch = 0
         self.simulator = CausalTwinSimulator(domain=initial_domain, seed=42)
         self.discovery_engine = CausalDiscoveryEngine(edge_threshold=0.12, window_size=250)
         self.domain: str = initial_domain
@@ -60,29 +63,38 @@ class TwinRuntime:
         self.recommendation: dict[str, Any] = {}
         self.refutation: dict[str, Any] = {}
         self.sensitivity_analysis: list[dict[str, Any]] = []
-        self._init_simulator_buffer(initial_domain)
+        self._cache_lock = threading.Lock()
+        self._bench_cache_lock = threading.Lock()
+        self._warmup_started = False
+        self._domain_cache: dict[str, dict[str, Any]] = {}
+        self._benchmark_cache: dict[str, dict[str, Any]] = {}
+        self._warm_domain_cache(initial_domain)
+        self._restore_from_cache(initial_domain)
 
-    def _init_simulator_buffer(self, domain: str) -> None:
-        self.simulator.switch_domain(domain)
-        self.domain = domain
-        self.mode = "baseline"
-        self.dataset_source = "simulator"
-        self.outcome_var = self.simulator.spec.outcome_var
-        self.active_interventions = {}
-        self.buffer = self.simulator.generate_batch(n_samples=250)
-        self._recompute_models(run_refutation=True)
+    def start_background_warmup(self) -> None:
+        if self._warmup_started:
+            return
+        self._warmup_started = True
+        remaining_domains = [dom for dom in DOMAIN_SPECS if dom != self.domain]
+        threading.Thread(
+            target=self._warm_background_caches,
+            args=(self.domain, remaining_domains),
+            daemon=True,
+        ).start()
 
-    def _recompute_models(self, run_refutation: bool = False) -> None:
-        df = self.buffer.tail(251).reset_index(drop=True)
-        levers = (
-            [self.simulator.spec.root_lever]
-            if self.domain in DOMAIN_SPECS
-            else None
-        )
+    def _compute_models(
+        self,
+        df: pd.DataFrame,
+        domain: str,
+        outcome_var: str,
+        run_refutation: bool = False,
+        existing_refutation: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], CounterfactualEngine, dict[str, Any], dict[str, Any]]:
+        levers = [DOMAIN_SPECS[domain].root_lever] if domain in DOMAIN_SPECS else None
         disc = self.discovery_engine.discover(
             df,
             actionable_levers=levers,
-            outcome_var=self.outcome_var,
+            outcome_var=outcome_var,
         )
         if levers is None:
             inferred_levers = [
@@ -98,29 +110,30 @@ class TwinRuntime:
                         key=lambda kv: kv[1]["causal_path_strength"],
                         reverse=True,
                     )
-                    if n != self.outcome_var and meta["causal_path_strength"] > 0.0
+                    if n != outcome_var and meta["causal_path_strength"] > 0.0
                 ][:1]
             levers = inferred_levers or None
 
         cf = CounterfactualEngine.from_discovery(
             df,
             disc,
-            outcome_var=self.outcome_var,
+            outcome_var=outcome_var,
             actionable_levers=levers,
         )
         target_p = 0.15
-        if self.outcome_var != "failure_probability":
-            med = float(df[self.outcome_var].median())
+        if outcome_var != "failure_probability":
+            med = float(df[outcome_var].median())
             target_p = float(np.clip(med * 0.5, 0.05, 0.45))
 
         rec = cf.recommend_minimum_intervention(target_failure_prob=target_p)
-        if run_refutation or not self.refutation:
+        ref = existing_refutation or {}
+        if run_refutation or not ref:
             try:
-                ref = cf.run_causal_refutation(num_simulations=15)
+                ref = cf.run_causal_refutation(num_simulations=12)
             except Exception as exc:  # pragma: no cover - defensive fallback for degenerate custom CSVs
                 ref = {
                     "treatment": cf.actionable_levers[0] if cf.actionable_levers else "",
-                    "outcome": self.outcome_var,
+                    "outcome": outcome_var,
                     "estimated_effect": 0.0,
                     "placebo_new_effect": 0.0,
                     "placebo_p_value": 0.0,
@@ -131,11 +144,152 @@ class TwinRuntime:
                     "causal_confidence_score": 0.0,
                     "error": str(exc),
                 }
+        return disc, cf, rec, ref
+
+    def _warm_background_caches(self, initial_domain: str, remaining_domains: list[str]) -> None:
+        self._warm_benchmark_models(initial_domain)
+        for dom in remaining_domains:
+            self._warm_domain_cache(dom)
+        for dom in remaining_domains:
+            self._warm_benchmark_models(dom)
+
+    def _warm_benchmark_models(self, domain: str) -> dict[str, Any]:
+        with self._bench_cache_lock:
+            if domain in self._benchmark_cache:
+                return self._benchmark_cache[domain]
+            spec = DOMAIN_SPECS[domain]
+            bench_sim = CausalTwinSimulator(domain=domain, seed=100)
+            hist_base = bench_sim.generate_batch(n_samples=200)
+            bench_sim.inject_decoy_spike()
+            hist_decoy = bench_sim.generate_batch(n_samples=60)
+            hist_df = pd.concat([hist_base, hist_decoy], ignore_index=True)
+
+            disc = self.discovery_engine.discover(hist_df, actionable_levers=[spec.root_lever])
+            cf_engine = CounterfactualEngine.from_discovery(
+                hist_df, disc, actionable_levers=[spec.root_lever]
+            )
+
+            feature_cols = [c for c in spec.columns if c != spec.outcome_var]
+            rf = RandomForestRegressor(n_estimators=25, max_depth=4, random_state=42)
+            rf.fit(hist_df[feature_cols].to_numpy(), hist_df[spec.outcome_var].to_numpy())
+            feat_means = hist_df[feature_cols].mean()
+            feat_stds = hist_df[feature_cols].std().replace(0.0, 1.0)
+            pearsons = {
+                c: abs(float(hist_df[c].corr(hist_df[spec.outcome_var])))
+                for c in feature_cols
+            }
+            entry = {
+                "disc": disc,
+                "cf_engine": cf_engine,
+                "feature_cols": feature_cols,
+                "rf": rf,
+                "feat_means": feat_means,
+                "feat_stds": feat_stds,
+                "pearsons": pearsons,
+            }
+            self._benchmark_cache[domain] = entry
+            return entry
+
+    def _warm_domain_cache(self, domain: str) -> dict[str, Any]:
+        with self._cache_lock:
+            if domain in self._domain_cache:
+                return self._domain_cache[domain]
+            sim = CausalTwinSimulator(domain=domain, seed=42)
+            df = sim.generate_batch(n_samples=250)
+            disc, cf, rec, ref = self._compute_models(
+                df,
+                domain=domain,
+                outcome_var=sim.spec.outcome_var,
+                run_refutation=True,
+            )
+            entry = {
+                "discovery_result": disc,
+                "cf_engine": cf,
+                "recommendation": rec,
+                "refutation": ref,
+            }
+            self._domain_cache[domain] = entry
+            return entry
+
+    def _restore_from_cache(self, domain: str) -> None:
+        self.simulator.switch_domain(domain)
+        self.domain = domain
+        self.mode = "baseline"
+        self.dataset_source = "simulator"
+        self.outcome_var = self.simulator.spec.outcome_var
+        self.active_interventions = {}
+        self.buffer = self.simulator.generate_batch(n_samples=250)
+        cached = self._domain_cache.get(domain)
+        if cached is None and domain in DOMAIN_SPECS:
+            cached = self._warm_domain_cache(domain)
+        if cached:
+            self.discovery_result = cached["discovery_result"]
+            self.cf_engine = cached["cf_engine"]
+            self.refutation = cached["refutation"]
+            latest_obs = {col: float(self.buffer[col].iloc[-1]) for col in self.buffer.columns}
+            self.recommendation = self.cf_engine.recommend_minimum_intervention(
+                target_failure_prob=0.15,
+                baseline_row=latest_obs,
+            )
+        else:
+            disc, cf, rec, ref = self._compute_models(
+                self.buffer, domain=domain, outcome_var=self.outcome_var, run_refutation=True
+            )
+            self.discovery_result = disc
+            self.cf_engine = cf
+            self.recommendation = rec
             self.refutation = ref
 
-        self.discovery_result = disc
-        self.cf_engine = cf
-        self.recommendation = rec
+    def _refresh_recommendation_fast(self) -> None:
+        if self.cf_engine is None or self.buffer.empty:
+            return
+        latest_obs = {col: float(self.buffer[col].iloc[-1]) for col in self.buffer.columns}
+        target_p = 0.15
+        if self.outcome_var != "failure_probability":
+            med = float(self.buffer[self.outcome_var].median())
+            target_p = float(np.clip(med * 0.5, 0.05, 0.45))
+        self.recommendation = self.cf_engine.recommend_minimum_intervention(
+            target_failure_prob=target_p,
+            baseline_row=latest_obs,
+        )
+
+    def _trigger_background_recompute(self) -> None:
+        if (
+            self._recomputing
+            or self._cache_lock.locked()
+            or self._bench_cache_lock.locked()
+        ):
+            return
+
+        def worker() -> None:
+            if not self._recompute_lock.acquire(blocking=False):
+                return
+            try:
+                self._recomputing = True
+                with self._lock:
+                    epoch = self._epoch
+                    df = self.buffer.tail(251).reset_index(drop=True).copy()
+                    domain = self.domain
+                    outcome_var = self.outcome_var
+                    existing_ref = self.refutation
+                disc, cf, rec, ref = self._compute_models(
+                    df,
+                    domain=domain,
+                    outcome_var=outcome_var,
+                    run_refutation=False,
+                    existing_refutation=existing_ref,
+                )
+                with self._lock:
+                    if self._epoch == epoch:
+                        self.discovery_result = disc
+                        self.cf_engine = cf
+                        self.recommendation = rec
+                        self.refutation = ref
+            finally:
+                self._recomputing = False
+                self._recompute_lock.release()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def get_state_payload(self, history_limit: int = 60) -> dict[str, Any]:
         with self._lock:
@@ -200,15 +354,15 @@ class TwinRuntime:
 
     def switch_domain(self, domain: str) -> dict[str, Any]:
         with self._lock:
+            self._epoch += 1
             self.sensitivity_analysis = []
-            self.refutation = {}
-            self._init_simulator_buffer(domain)
+            self._restore_from_cache(domain)
             return self.get_state_payload()
 
     def inject_fault(self, fault_type: str) -> dict[str, Any]:
         with self._lock:
             if self.domain not in DOMAIN_SPECS:
-                self._init_simulator_buffer("cloud_microservices")
+                self._restore_from_cache("cloud_microservices")
 
             if fault_type == "root_cause":
                 self.active_interventions = {}
@@ -216,17 +370,18 @@ class TwinRuntime:
                 self.mode = "root_cause_fault"
                 burst = self.simulator.generate_batch(n_samples=25)
                 self.buffer = pd.concat([self.buffer, burst], ignore_index=True).tail(250)
+                self._refresh_recommendation_fast()
             elif fault_type == "decoy_spike":
                 self.active_interventions = {}
                 self.simulator.inject_decoy_spike()
                 self.mode = "decoy_spike"
                 burst = self.simulator.generate_batch(n_samples=25)
                 self.buffer = pd.concat([self.buffer, burst], ignore_index=True).tail(250)
+                self._refresh_recommendation_fast()
             elif fault_type == "reset":
-                self.active_interventions = {}
-                self.simulator.reset_system()
-                self.mode = "baseline"
-                self.buffer = self.simulator.generate_batch(n_samples=250)
+                self._epoch += 1
+                self._restore_from_cache(self.domain)
+                return self.get_state_payload()
             elif fault_type == "apply_fix":
                 rec = self.recommendation.get("recommended_interventions") or {
                     self.simulator.spec.root_lever: 90.0
@@ -237,11 +392,13 @@ class TwinRuntime:
                     n_samples=25, interventions=self.active_interventions
                 )
                 self.buffer = pd.concat([self.buffer, burst], ignore_index=True).tail(250)
+                self._refresh_recommendation_fast()
             else:
                 raise ValueError(f"Unsupported fault_type: {fault_type}")
 
-            self._recompute_models(run_refutation=True)
-            return self.get_state_payload()
+            payload = self.get_state_payload()
+        self._trigger_background_recompute()
+        return payload
 
     def simulate_what_if(
         self,
@@ -261,14 +418,23 @@ class TwinRuntime:
                     "Uploaded CSV must contain at least 20 clean numeric rows and 3 numeric columns."
                 )
 
+            self._epoch += 1
             self.domain = "custom_csv"
             self.mode = "custom_csv"
             self.dataset_source = filename
             self.active_interventions = {}
             self.outcome_var = _infer_outcome_column(numeric_df)
             self.buffer = numeric_df.tail(250).reset_index(drop=True)
-            self.refutation = {}
-            self._recompute_models(run_refutation=True)
+            disc, cf, rec, ref = self._compute_models(
+                self.buffer,
+                domain="custom_csv",
+                outcome_var=self.outcome_var,
+                run_refutation=True,
+            )
+            self.discovery_result = disc
+            self.cf_engine = cf
+            self.recommendation = rec
+            self.refutation = ref
 
             sensitivity: list[dict[str, Any]] = []
             if self.cf_engine is not None:
@@ -298,15 +464,19 @@ class TwinRuntime:
             return self.get_state_payload()
 
     def advance_tick(self) -> dict[str, Any]:
+        should_recompute = False
         with self._lock:
             self.tick += 1
             if self.domain in DOMAIN_SPECS:
                 step_row = self.simulator.step(interventions=self.active_interventions or None)
                 next_df = pd.DataFrame([step_row])
                 self.buffer = pd.concat([self.buffer, next_df], ignore_index=True).tail(250)
-                if self.tick % 5 == 0:
-                    self._recompute_models(run_refutation=False)
-            return self.get_state_payload()
+                if self.mode != "baseline" and self.tick % 30 == 0:
+                    should_recompute = True
+            payload = self.get_state_payload()
+        if should_recompute:
+            self._trigger_background_recompute()
+        return payload
 
     def run_benchmark(self, n_trials: int = 50) -> dict[str, Any]:
         domain = self.domain if self.domain in DOMAIN_SPECS else "cloud_microservices"
@@ -314,34 +484,21 @@ class TwinRuntime:
         n_decoy_trials = n_trials // 2
         n_fault_trials = n_trials - n_decoy_trials
 
-        # Discover causal structure and structural equations on fresh observational data.
-        bench_sim = CausalTwinSimulator(domain=domain, seed=100)
-        hist_base = bench_sim.generate_batch(n_samples=200)
-        bench_sim.inject_decoy_spike()
-        hist_decoy = bench_sim.generate_batch(n_samples=60)
-        hist_df = pd.concat([hist_base, hist_decoy], ignore_index=True)
-
-        disc = self.discovery_engine.discover(hist_df, actionable_levers=[spec.root_lever])
-        cf_engine = CounterfactualEngine.from_discovery(
-            hist_df, disc, actionable_levers=[spec.root_lever]
-        )
-
-        feature_cols = [c for c in spec.columns if c != spec.outcome_var]
-        rf = RandomForestRegressor(n_estimators=25, max_depth=4, random_state=42)
-        rf.fit(hist_df[feature_cols].to_numpy(), hist_df[spec.outcome_var].to_numpy())
-        feat_means = hist_df[feature_cols].mean()
-        feat_stds = hist_df[feature_cols].std().replace(0.0, 1.0)
-        pearsons = {
-            c: abs(float(hist_df[c].corr(hist_df[spec.outcome_var])))
-            for c in feature_cols
-        }
+        models = self._benchmark_cache.get(domain) or self._warm_benchmark_models(domain)
+        disc = models["disc"]
+        cf_engine = models["cf_engine"]
+        feature_cols = models["feature_cols"]
+        rf = models["rf"]
+        feat_means = models["feat_means"]
+        feat_stds = models["feat_stds"]
+        pearsons = models["pearsons"]
 
         rf_false_alarms = 0
         causal_false_alarms = 0
         rf_preventions = 0
         causal_preventions = 0
 
-        # 25 decoy-spike trials: spike decoy > 92% while true failure stays < 0.25.
+        # Phase 1: 25 decoy-spike trials (spurious sensor spikes without active failure).
         for trial in range(n_decoy_trials):
             trial_sim = CausalTwinSimulator(domain=domain, seed=1000 + trial)
             trial_sim.inject_decoy_spike()
@@ -359,7 +516,6 @@ class TwinRuntime:
             if rf_scores[rf_top_suspect] > 0.05 or z_scores[spec.decoy_var] > 2.0:
                 rf_false_alarms += 1
 
-            # CausalTwin checks causal path strength and true risk before raising a root-cause alarm.
             causal_suspects = [
                 c
                 for c in feature_cols
@@ -370,16 +526,13 @@ class TwinRuntime:
             if causal_suspects:
                 causal_false_alarms += 1
 
-        # 25 root-cause-fault trials: evaluate intervention prevention success (< 0.15 failure).
-        # Candidate operational controls are the root lever and the decoy control; symptoms cannot be clamped directly.
+        # Phase 2: 25 root-cause fault trials evaluating intervention prevention (< 15% SLA).
         control_candidates = [spec.root_lever, spec.decoy_var]
         for trial in range(n_fault_trials):
             trial_sim = CausalTwinSimulator(domain=domain, seed=2000 + trial)
             trial_sim.inject_root_cause_fault()
             obs = trial_sim.step()
 
-            # Baseline RF + Pearson correlation ranks controllable levers by learned importance * correlation
-            # (observational models mistake correlated/decoy sensors or downstream symptoms for root levers).
             rf_scores = {
                 c: float(rf.feature_importances_[feature_cols.index(c)]) * pearsons[c]
                 for c in control_candidates
@@ -467,6 +620,7 @@ async def _telemetry_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    runtime.start_background_warmup()
     task = asyncio.create_task(_telemetry_loop())
     try:
         yield
@@ -478,7 +632,7 @@ async def lifespan(_: FastAPI):
             pass
 
 
-app = FastAPI(title="CausalTwin SNH '26 API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="CausalTwin API", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

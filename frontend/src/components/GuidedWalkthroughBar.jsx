@@ -45,14 +45,14 @@ export default function GuidedWalkthroughBar({
 
   return (
     <section
-      aria-label="Guided Judge Walkthrough"
+      aria-label="Guided Walkthrough"
       className="rounded-xl border border-cyan-500/30 bg-gradient-to-r from-slate-900/95 via-slate-900/80 to-indigo-950/50 px-4 py-3 shadow-lg"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <Compass className="h-4 w-4 text-cyan-400" />
           <span className="text-xs font-bold uppercase tracking-wider text-cyan-200">
-            Guided Judge Walkthrough
+            Guided Walkthrough
           </span>
         </div>
 

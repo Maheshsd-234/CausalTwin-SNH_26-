@@ -57,7 +57,7 @@ export default function RecommendationCard({
         </span>
       </div>
 
-      {/* Prescriptive minimum intervention headline */}
+      {/* Prescriptive Minimum Intervention Summary */}
       <div className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-950/25 p-3">
         <div className="text-xs font-semibold text-emerald-200">
           {Math.abs(delta) < 0.05 ? (
@@ -87,7 +87,7 @@ export default function RecommendationCard({
         </div>
       </div>
 
-      {/* Explicit contrast box */}
+      {/* Non-Causal Decoy Warning Contrast */}
       {spuriousVar && (
         <div className="mt-3 rounded-lg border border-amber-500/35 bg-amber-950/20 p-3">
           <div className="flex items-start gap-2">

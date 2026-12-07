@@ -67,7 +67,7 @@ export default function CsvUploadModal({ open, onClose, onUploaded }) {
           </button>
         </div>
 
-        {/* Drag and Drop Zone */}
+        {/* CSV Drag-and-Drop Upload Zone */}
         <div
           onDragOver={(e) => {
             e.preventDefault();

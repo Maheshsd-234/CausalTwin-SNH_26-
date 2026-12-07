@@ -182,7 +182,7 @@ export default function WhatIfSimulator({
       )}
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Sliders */}
+        {/* Counterfactual Variable Intervention Sliders */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:col-span-7">
           {sliderNodes.map((node) => {
             const val = displayedValues[node.id] ?? 0;
@@ -236,7 +236,7 @@ export default function WhatIfSimulator({
           })}
         </div>
 
-        {/* Side-by-side Risk Comparison + Downstream Shifts */}
+        {/* Baseline vs. Counterfactual Risk Comparison */}
         <div className="flex flex-col justify-between rounded-lg border border-slate-800 bg-slate-950/80 p-4 lg:col-span-5">
           <div>
             <div className="flex items-center justify-between">

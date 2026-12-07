@@ -36,14 +36,12 @@ def test_switch_domain_fault_lifecycle_and_what_if() -> None:
         assert sw_data["root_lever"] == "coolant_flow"
         assert sw_data["decoy_var"] == "vibration_decoy"
 
-        # Inject root-cause fault -> failure spikes > 0.75
         fault_res = client.post("/api/inject-fault", json={"fault_type": "root_cause"})
         assert fault_res.status_code == 200
         fault_data = fault_res.json()
         assert fault_data["mode"] == "root_cause_fault"
         assert fault_data["latest_telemetry"]["failure_probability"] > 0.75
 
-        # What-if on root lever vs decoy
         wi_fix = client.post("/api/what-if", json={"interventions": {"coolant_flow": 90.0}})
         assert wi_fix.status_code == 200
         assert wi_fix.json()["counterfactual_failure_prob"] < 0.15
@@ -52,26 +50,22 @@ def test_switch_domain_fault_lifecycle_and_what_if() -> None:
         assert wi_decoy.status_code == 200
         assert abs(wi_decoy.json()["failure_prob_delta"]) < 0.03
 
-        # Apply counterfactual fix -> failure drops < 0.15
         fix_res = client.post("/api/inject-fault", json={"fault_type": "apply_fix"})
         assert fix_res.status_code == 200
         assert fix_res.json()["mode"] == "fix_applied"
         assert fix_res.json()["latest_telemetry"]["failure_probability"] < 0.15
 
-        # Decoy spike -> decoy > 92% while failure stays < 0.25
         decoy_res = client.post("/api/inject-fault", json={"fault_type": "decoy_spike"})
         assert decoy_res.status_code == 200
         decoy_data = decoy_res.json()
         assert decoy_data["latest_telemetry"]["vibration_decoy"] > 92.0
         assert decoy_data["latest_telemetry"]["failure_probability"] < 0.25
 
-        # Reset -> back to baseline
         reset_res = client.post("/api/inject-fault", json={"fault_type": "reset"})
         assert reset_res.status_code == 200
         assert reset_res.json()["mode"] == "baseline"
         assert reset_res.json()["latest_telemetry"]["failure_probability"] < 0.15
 
-        # Restore default domain
         client.post("/api/switch-domain", json={"domain": "cloud_microservices"})
 
 
@@ -96,7 +90,6 @@ def test_upload_csv_and_benchmark() -> None:
         )
         assert bad_res.status_code == 400
 
-        # Switch back to cloud_microservices and run 50-trial benchmark
         client.post("/api/switch-domain", json={"domain": "cloud_microservices"})
         bench_res = client.get("/api/benchmark")
         assert bench_res.status_code == 200

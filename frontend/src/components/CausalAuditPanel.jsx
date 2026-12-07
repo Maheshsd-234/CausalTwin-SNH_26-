@@ -39,7 +39,7 @@ export default function CausalAuditPanel({
       </div>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Step-by-step causal trace */}
+        {/* 3-Step Causal Explanation Trace */}
         <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/75 p-4 lg:col-span-4">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
             Causal Explanation Trace
@@ -86,7 +86,7 @@ export default function CausalAuditPanel({
           </ol>
         </div>
 
-        {/* DoWhy Refutation Tests */}
+        {/* DoWhy Empirical Refutation Suite */}
         <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/75 p-4 lg:col-span-4">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
@@ -173,7 +173,7 @@ export default function CausalAuditPanel({
           </div>
         </div>
 
-        {/* Edge Stability Metrics */}
+        {/* Pruned DAG Edge Weights */}
         <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/75 p-4 lg:col-span-4">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">

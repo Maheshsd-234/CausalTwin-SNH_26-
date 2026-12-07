@@ -10,7 +10,6 @@ async function request(path, options = {}) {
         message = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
       }
     } catch {
-      // Ignore non-JSON error payloads
     }
     throw new Error(message);
   }
@@ -84,7 +83,6 @@ export function connectTelemetrySocket({ onMessage, onStatusChange }) {
         const data = JSON.parse(event.data);
         onMessage?.(data);
       } catch {
-        // Ignore malformed telemetry frames
       }
     };
 
