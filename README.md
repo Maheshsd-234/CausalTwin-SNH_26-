@@ -7,6 +7,16 @@
 
 ---
 
+## Live Deployment
+
+- **Live Dashboard (Vercel):** https://causal-twin-snh-26.vercel.app/
+- **Backend API Health (Render):** https://causaltwin-backend-g5hm.onrender.com/health
+- **API Docs (Swagger UI):** https://causaltwin-backend-g5hm.onrender.com/docs
+
+*(Note: Because the backend runs on Render's free tier, the initial request after idle sleep may take ~30–60s to wake the container.)*
+
+---
+
 ## Core Capabilities
 
 - **Dual Industrial Digital Twins:** Switch seamlessly between **Cloud Microservices** (`cache_hit_rate` → `db_lock_wait_ms` → `api_latency_ms` → `failure_probability`, with spurious `cpu_utilization`) and **NASA Turbofan Engine** (`coolant_flow` → `core_temp` → `compressor_pressure` → `exhaust_temp` → `failure_probability`, with spurious `vibration_decoy`).
