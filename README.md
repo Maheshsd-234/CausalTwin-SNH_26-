@@ -138,6 +138,12 @@ npm run dev
 ```
 Open `http://localhost:5173`.
 
+### Option 3: Render Cloud Deployment (Backend)
+Deploy directly using the included [render.yaml](render.yaml) Blueprint (Docker runtime, health check `/health`, dynamic `$PORT`), or configure a **Python Web Service** with:
+- **Root Directory:** `backend` (uses `.python-version` `3.11.9`)
+- **Build Command:** `pip install -r requirements.txt`
+- **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+
 ---
 
 ## Testing & Verification

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import threading
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -18,6 +19,7 @@ from sklearn.ensemble import RandomForestRegressor
 
 from app.causal_engine import CausalDiscoveryEngine
 from app.counterfactual import CounterfactualEngine
+from app.prewarm import CACHE_PATH, deserialize_discovery
 from app.simulator import DOMAIN_SPECS, CausalTwinSimulator
 
 
@@ -68,8 +70,51 @@ class TwinRuntime:
         self._warmup_started = False
         self._domain_cache: dict[str, dict[str, Any]] = {}
         self._benchmark_cache: dict[str, dict[str, Any]] = {}
-        self._warm_domain_cache(initial_domain)
+        self._load_prewarmed_caches()
+        if initial_domain not in self._domain_cache:
+            self._warm_domain_cache(initial_domain)
         self._restore_from_cache(initial_domain)
+
+    def _load_prewarmed_caches(self) -> None:
+        if not CACHE_PATH.exists():
+            return
+        try:
+            payload = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return
+
+        for domain, raw_entry in payload.get("domains", {}).items():
+            if domain not in DOMAIN_SPECS:
+                continue
+            try:
+                spec = DOMAIN_SPECS[domain]
+                sim = CausalTwinSimulator(domain=domain, seed=42)
+                df = sim.generate_batch(n_samples=250)
+                disc = deserialize_discovery(raw_entry["discovery_result"])
+                cf = CounterfactualEngine.from_discovery(
+                    df,
+                    disc,
+                    outcome_var=spec.outcome_var,
+                    actionable_levers=[spec.root_lever],
+                )
+                rec = cf.recommend_minimum_intervention(target_failure_prob=0.15)
+                self._domain_cache[domain] = {
+                    "discovery_result": disc,
+                    "cf_engine": cf,
+                    "recommendation": rec,
+                    "refutation": raw_entry["refutation"],
+                }
+            except Exception:
+                continue
+
+        for domain, raw_entry in payload.get("benchmarks", {}).items():
+            if domain not in DOMAIN_SPECS:
+                continue
+            try:
+                disc = deserialize_discovery(raw_entry["discovery_result"])
+                self._benchmark_cache[domain] = self._build_benchmark_entry(domain, disc=disc)
+            except Exception:
+                continue
 
     def start_background_warmup(self) -> None:
         if self._warmup_started:
@@ -153,40 +198,46 @@ class TwinRuntime:
         for dom in remaining_domains:
             self._warm_benchmark_models(dom)
 
+    def _build_benchmark_entry(
+        self, domain: str, disc: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        spec = DOMAIN_SPECS[domain]
+        bench_sim = CausalTwinSimulator(domain=domain, seed=100)
+        hist_base = bench_sim.generate_batch(n_samples=200)
+        bench_sim.inject_decoy_spike()
+        hist_decoy = bench_sim.generate_batch(n_samples=60)
+        hist_df = pd.concat([hist_base, hist_decoy], ignore_index=True)
+
+        resolved_disc = disc or self.discovery_engine.discover(
+            hist_df, actionable_levers=[spec.root_lever]
+        )
+        cf_engine = CounterfactualEngine.from_discovery(
+            hist_df, resolved_disc, actionable_levers=[spec.root_lever]
+        )
+        feature_cols = [c for c in spec.columns if c != spec.outcome_var]
+        rf = RandomForestRegressor(n_estimators=25, max_depth=4, random_state=42)
+        rf.fit(hist_df[feature_cols].to_numpy(), hist_df[spec.outcome_var].to_numpy())
+        feat_means = hist_df[feature_cols].mean()
+        feat_stds = hist_df[feature_cols].std().replace(0.0, 1.0)
+        pearsons = {
+            c: abs(float(hist_df[c].corr(hist_df[spec.outcome_var])))
+            for c in feature_cols
+        }
+        return {
+            "disc": resolved_disc,
+            "cf_engine": cf_engine,
+            "feature_cols": feature_cols,
+            "rf": rf,
+            "feat_means": feat_means,
+            "feat_stds": feat_stds,
+            "pearsons": pearsons,
+        }
+
     def _warm_benchmark_models(self, domain: str) -> dict[str, Any]:
         with self._bench_cache_lock:
             if domain in self._benchmark_cache:
                 return self._benchmark_cache[domain]
-            spec = DOMAIN_SPECS[domain]
-            bench_sim = CausalTwinSimulator(domain=domain, seed=100)
-            hist_base = bench_sim.generate_batch(n_samples=200)
-            bench_sim.inject_decoy_spike()
-            hist_decoy = bench_sim.generate_batch(n_samples=60)
-            hist_df = pd.concat([hist_base, hist_decoy], ignore_index=True)
-
-            disc = self.discovery_engine.discover(hist_df, actionable_levers=[spec.root_lever])
-            cf_engine = CounterfactualEngine.from_discovery(
-                hist_df, disc, actionable_levers=[spec.root_lever]
-            )
-
-            feature_cols = [c for c in spec.columns if c != spec.outcome_var]
-            rf = RandomForestRegressor(n_estimators=25, max_depth=4, random_state=42)
-            rf.fit(hist_df[feature_cols].to_numpy(), hist_df[spec.outcome_var].to_numpy())
-            feat_means = hist_df[feature_cols].mean()
-            feat_stds = hist_df[feature_cols].std().replace(0.0, 1.0)
-            pearsons = {
-                c: abs(float(hist_df[c].corr(hist_df[spec.outcome_var])))
-                for c in feature_cols
-            }
-            entry = {
-                "disc": disc,
-                "cf_engine": cf_engine,
-                "feature_cols": feature_cols,
-                "rf": rf,
-                "feat_means": feat_means,
-                "feat_stds": feat_stds,
-                "pearsons": pearsons,
-            }
+            entry = self._build_benchmark_entry(domain)
             self._benchmark_cache[domain] = entry
             return entry
 
@@ -614,8 +665,11 @@ async def _telemetry_loop() -> None:
     while True:
         await asyncio.sleep(1.0)
         if ws_manager.active:
-            payload = await asyncio.to_thread(runtime.advance_tick)
-            await ws_manager.broadcast({"type": "telemetry_tick", **payload})
+            try:
+                payload = await asyncio.to_thread(runtime.advance_tick)
+                await ws_manager.broadcast({"type": "telemetry_tick", **payload})
+            except Exception:
+                continue
 
 
 @asynccontextmanager
